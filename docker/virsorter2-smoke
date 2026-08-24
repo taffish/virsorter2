@@ -1,0 +1,306 @@
+#!/bin/sh
+set -eu
+
+mode="${1:-}"
+
+case "$mode" in
+  identity)
+    test "$(virsorter --version 2>&1)" = "virsorter, version 2.2.4"
+    virsorter-upstream --version 2>&1 \
+      | grep -Fx 'virsorter-upstream, version 2.2.4' >/dev/null
+    python -c 'import importlib.metadata as md; assert md.version("virsorter") == "2.2.4"'
+    grep -Fx 'upstream_commit=9f8ae48279ebfb906558b233f6fc84fa5cc1d390' \
+      /opt/virsorter2/share/doc/virsorter2/source.txt >/dev/null
+    grep -Fx 'runtime_package_sha256=4f5aaf1b084bc88827f0b94df7f2d8f2dbf141fc1a39c5bb45ae2f42286f4de8' \
+      /opt/virsorter2/share/doc/virsorter2/source.txt >/dev/null
+    ;;
+  commands)
+    for helper in \
+      sh awk basename cat cp grep gunzip ln mkdir mv printf rm rmdir sed sleep \
+      tail tar touch tr wc wget xargs
+    do
+      command -v "$helper" >/dev/null
+    done
+    virsorter --help 2>&1 | grep -F 'workflow for identifying viral sequences' >/dev/null
+    virsorter run --help 2>&1 | grep -F -- '--use-conda-off' >/dev/null
+    virsorter setup --help 2>&1 | grep -F -- '--skip-deps-install' >/dev/null
+    virsorter train-feature --help 2>&1 | grep -F 'Training features for customized classifier' >/dev/null
+    virsorter train-model --help 2>&1 | grep -F 'Training customized classifier model' >/dev/null
+    virsorter config --help 2>&1 | grep -F 'CLI for managing configurations.' >/dev/null
+    snakemake --version | grep -Fx '5.26.0' >/dev/null
+    prodigal -v 2>&1 | grep -F 'Prodigal V2.6.3' >/dev/null
+    hmmsearch -h 2>&1 | grep -F 'HMMER 3.4' >/dev/null
+    lastal -V 2>&1 | grep -F 'lastal 1654' >/dev/null
+    ncbi-genome-download --help 2>&1 | grep -F -- '--formats' >/dev/null
+    virsorter2-download-db --help 2>&1 | grep -F 'site-wide read-only reuse' >/dev/null
+    ;;
+  config)
+    tmp="/tmp/taf-virsorter2-config-$$"
+    package_config=/opt/conda/envs/virsorter2/lib/python3.8/site-packages/virsorter/template-config.yaml
+    test ! -e "$package_config"
+    rm -rf "$tmp"
+    mkdir -p "$tmp/home" "$tmp/database/group" "$tmp/database/hmm" "$tmp/database/rbs"
+    VIRSORTER2_CONFIG_HOME="$tmp/home" virsorter config --init-source --db-dir "$tmp/database" >/dev/null
+    VIRSORTER2_CONFIG_HOME="$tmp/home" virsorter config --show-source > "$tmp/source.txt"
+    grep -F "$tmp/home/.virsorter/template-config.yaml" "$tmp/source.txt" >/dev/null
+    VIRSORTER2_CONFIG_HOME="$tmp/home" virsorter config --get DBDIR > "$tmp/db.txt"
+    grep -Fx "DBDIR: $tmp/database" "$tmp/db.txt" >/dev/null
+    test ! -e "$package_config"
+    rm -rf "$tmp"
+    ;;
+  setup-plan)
+    tmp="/tmp/taf-virsorter2-setup-plan-$$"
+    rm -rf "$tmp"
+    mkdir -p "$tmp/home" "$tmp/database"
+    VIRSORTER2_CONFIG_HOME="$tmp/home" virsorter setup \
+      --db-dir "$tmp/database" \
+      --jobs 1 \
+      --skip-deps-install \
+      --dryrun > "$tmp/plan.log" 2>&1
+    grep -F 'download_hmm_pfam' "$tmp/plan.log" >/dev/null
+    grep -F 'download_hmm_viral' "$tmp/plan.log" >/dev/null
+    grep -F 'download_other_db' "$tmp/plan.log" >/dev/null
+    test -s "$tmp/home/.virsorter/template-config.yaml"
+    rm -rf "$tmp"
+    ;;
+  bio-tools)
+    tmp="/tmp/taf-virsorter2-bio-tools-$$"
+    rm -rf "$tmp"
+    mkdir -p "$tmp"
+    cp /opt/virsorter2/share/testdata/4seq.fa "$tmp/input.fa"
+    prodigal -p meta -i "$tmp/input.fa" -a "$tmp/proteins.faa" -o "$tmp/genes.gff" -f gff \
+      > "$tmp/prodigal.log" 2>&1
+    test -s "$tmp/proteins.faa"
+    test -s "$tmp/genes.gff"
+    cat > "$tmp/alignment.faa" <<'EOF'
+>protein_a
+MKTIIALSYIFCLVFADYKDDDDK
+>protein_b
+MKTIIALSYIFCLVFADYKDDDDE
+EOF
+    hmmbuild "$tmp/tiny.hmm" "$tmp/alignment.faa" > "$tmp/hmmbuild.log"
+    hmmpress "$tmp/tiny.hmm" > "$tmp/hmmpress.log"
+    hmmsearch --tblout "$tmp/hits.tbl" --noali "$tmp/tiny.hmm" "$tmp/alignment.faa" \
+      > "$tmp/hmmsearch.log"
+    grep -F 'protein_a' "$tmp/hits.tbl" >/dev/null
+    lastdb "$tmp/lastdb" "$tmp/input.fa"
+    lastal "$tmp/lastdb" "$tmp/input.fa" > "$tmp/last.maf"
+    test -s "$tmp/last.maf"
+    rm -rf "$tmp"
+    ;;
+  training)
+    tmp="/tmp/taf-virsorter2-training-$$"
+    rm -rf "$tmp"
+    mkdir -p "$tmp/home" "$tmp/database/group" "$tmp/database/hmm" "$tmp/database/rbs"
+    VIRSORTER2_CONFIG_HOME="$tmp/home" virsorter config --init-source --db-dir "$tmp/database" >/dev/null
+    python - "$tmp" <<'PY'
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+columns = [
+    "gene_size", "gene_overlap_perc", "density", "strand_switch_perc",
+    "atg_perc", "gtg_perc", "ttg_perc", "gc_mean", "gc_sd",
+    "rbs_DoubleA", "rbs_DoubleT", "rbs_NoA", "rbs_None", "rbs_OnlyA",
+    "rbs_OnlyT", "rbs_Other", "rbs_Other_GA", "rbs_SD_Bacteroidetes",
+    "rbs_SD_Canonical", "rbs_TATATA_3-6", "arc", "bac", "euk", "vir",
+    "mix", "unaligned", "hallmark",
+]
+for label, base in (("viral", 1.0), ("nonviral", 0.0)):
+    with (root / f"{label}.tsv").open("w") as handle:
+        handle.write("\t".join(columns) + "\n")
+        for row in range(10):
+            values = [str(base + row * 0.01 + index * 0.001) for index in range(len(columns))]
+            handle.write("\t".join(values) + "\n")
+PY
+    VIRSORTER2_CONFIG_HOME="$tmp/home" virsorter train-model \
+      --working-dir "$tmp/model-out" \
+      --viral-ftrfile "$tmp/viral.tsv" \
+      --nonviral-ftrfile "$tmp/nonviral.tsv" \
+      --jobs 1 \
+      --use-conda-off
+    test -s "$tmp/model-out/model"
+    test -s "$tmp/model-out/feature-importances.tsv"
+    grep -F 'importance' "$tmp/model-out/feature-importances.tsv" >/dev/null
+    rm -rf "$tmp"
+    ;;
+  db-boundary)
+    tmp="/tmp/taf-virsorter2-db-boundary-$$"
+    rm -rf "$tmp"
+    mkdir -p "$tmp/home"
+    printf '>tiny\nATGAAATAA\n' > "$tmp/input.fa"
+    if VIRSORTER2_CONFIG_HOME="$tmp/home" virsorter run \
+      --working-dir "$tmp/output" \
+      --seqfile "$tmp/input.fa" \
+      --db-dir "$tmp/missing-db" \
+      --jobs 1 \
+      --use-conda-off all > "$tmp/run.log" 2>&1; then
+      echo 'expected missing database preflight to fail' >&2
+      exit 1
+    fi
+    grep -F 'database directory is missing or incomplete' "$tmp/run.log" >/dev/null
+    grep -F 'Expected group/, hmm/, and rbs/' "$tmp/run.log" >/dev/null
+    test ! -e "$tmp/output/final-viral-combined.fa"
+    rm -rf "$tmp"
+    ;;
+  db-helper)
+    tmp="/tmp/taf-virsorter2-db-helper-$$"
+    rm -rf "$tmp"
+    mkdir -p "$tmp"
+    virsorter2-download-db --dry-run --db-root "$tmp/plan" --min-free-gb 0 \
+      > "$tmp/plan.txt"
+    grep -F 'Destination:' "$tmp/plan.txt" >/dev/null
+    grep -F 'record-4269607' "$tmp/plan.txt" >/dev/null
+    test ! -e "$tmp/plan"
+    python - "$tmp" <<'PY'
+from hashlib import md5
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import gzip
+import importlib.machinery
+import io
+import json
+import os
+from pathlib import Path
+import tarfile
+import threading
+import sys
+
+root = Path(sys.argv[1])
+module = importlib.machinery.SourceFileLoader(
+    "virsorter2_download_db", "/usr/local/bin/virsorter2-download-db"
+).load_module()
+
+# Prove byte-range resume and checksum failure removal without external network.
+payload = (b"taffish-virsorter2-resume\n" * 4096)
+class Handler(BaseHTTPRequestHandler):
+    saw_range = False
+    def do_GET(self):
+        start = 0
+        requested = self.headers.get("Range")
+        if requested:
+            type(self).saw_range = True
+            start = int(requested.split("=")[1].split("-")[0])
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{len(payload)-1}/{len(payload)}")
+        else:
+            self.send_response(200)
+        self.send_header("Content-Length", str(len(payload) - start))
+        self.end_headers()
+        self.wfile.write(payload[start:])
+    def log_message(self, *_args):
+        pass
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+thread = threading.Thread(target=server.serve_forever, daemon=True)
+thread.start()
+try:
+    downloads = root / "resume"
+    downloads.mkdir()
+    item = module.Download(
+        "fixture.bin", len(payload), md5(payload).hexdigest(),
+        f"http://127.0.0.1:{server.server_port}/fixture.bin"
+    )
+    (downloads / "fixture.bin.part").write_bytes(payload[:137])
+    result = module.download_one(item, downloads, retries=1)
+    assert result.read_bytes() == payload
+    assert Handler.saw_range
+    bad = module.Download(
+        "bad.bin", len(payload), "0" * 32,
+        f"http://127.0.0.1:{server.server_port}/bad.bin"
+    )
+    try:
+        module.download_one(bad, downloads, retries=1)
+    except module.InstallError:
+        pass
+    else:
+        raise AssertionError("bad checksum was accepted")
+    assert not (downloads / "bad.bin").exists()
+finally:
+    server.shutdown()
+    thread.join()
+
+# Exercise safe extraction, split gzip joining, final checks, permissions and promotion.
+cache = root / "cache"
+cache.mkdir()
+archive_root = root / "archive-root"
+for name in ("group", "hmm", "rbs"):
+    (archive_root / "db" / name).mkdir(parents=True, exist_ok=True)
+    (archive_root / "db" / name / "marker").write_text(name + "\n")
+with tarfile.open(cache / "db.tgz", "w:gz") as bundle:
+    bundle.add(archive_root / "db", arcname="db")
+
+expected = {}
+for domain in ("Archaea", "Bacteria", "Eukaryota", "Mixed", "Viruses"):
+    content = (domain + "-pfam\n").encode()
+    with gzip.open(cache / f"Pfam-A-{domain}.hmm.gz", "wb") as handle:
+        handle.write(content)
+    expected[f"hmm/pfam/Pfam-A-{domain}.hmm"] = md5(content).hexdigest()
+mapping = b"PF00001\tfixture\n"
+with gzip.open(cache / "Pfam-A-acc2desc.tsv.gz", "wb") as handle:
+    handle.write(mapping)
+expected["hmm/pfam/Pfam-A-acc2desc.tsv"] = md5(mapping).hexdigest()
+combined = b"HMMER3/f fixture\nNAME tiny\n//\n"
+compressed = gzip.compress(combined)
+cut1 = max(1, len(compressed) // 3)
+cut2 = max(cut1 + 1, 2 * len(compressed) // 3)
+for index, chunk in zip(("00", "01", "02"), (compressed[:cut1], compressed[cut1:cut2], compressed[cut2:])):
+    (cache / f"combined.hmm.gz.split_{index}").write_bytes(chunk)
+expected["hmm/viral/combined.hmm"] = md5(combined).hexdigest()
+module.FINAL_MD5 = expected
+
+stage = root / "stage"
+stage.mkdir()
+module.unpack_primary(cache, stage)
+module.write_manifest(stage, "zenodo")
+module.set_shared_permissions(stage)
+assert module.verify_install(stage, thorough=True)["source"] == "zenodo"
+assert oct((stage / "group").stat().st_mode & 0o777) == "0o755"
+assert oct((stage / module.MANIFEST_NAME).stat().st_mode & 0o777) == "0o644"
+destination = root / module.DB_RELEASE
+module.promote(stage, destination, force=False)
+assert destination.is_dir() and not stage.exists()
+
+# Prove the process lock rejects a concurrent installer.
+lock = module.acquire_lock(root)
+pid = os.fork()
+if pid == 0:
+    lock.close()
+    try:
+        module.acquire_lock(root)
+    except module.InstallError:
+        os._exit(0)
+    os._exit(1)
+_, status = os.waitpid(pid, 0)
+lock.close()
+assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+
+# Re-running against a complete destination must verify and return without
+# downloading or replacing the database.
+assert module.main(["--db-root", str(root), "--min-free-gb", "0"]) == 0
+
+# Prove rollback-safe forced promotion leaves the new complete directory.
+replacement = root / "replacement"
+replacement.mkdir()
+(replacement / "new").write_text("new\n")
+module.promote(replacement, destination, force=True)
+assert (destination / "new").is_file()
+assert not list(root.glob(".record-4269607.backup-*"))
+PY
+    rm -rf "$tmp"
+    ;;
+  mounted-db)
+    test -d /db/group
+    test -d /db/hmm
+    test -d /db/rbs
+    test -f /db/.taffish-mount-marker
+    if touch /db/.taffish-write-probe 2>/dev/null; then
+      echo 'expected /db to be mounted read-only' >&2
+      rm -f /db/.taffish-write-probe
+      exit 1
+    fi
+    ;;
+  *)
+    echo 'Usage: virsorter2-smoke {identity|commands|config|setup-plan|bio-tools|training|db-boundary|db-helper|mounted-db}' >&2
+    exit 2
+    ;;
+esac

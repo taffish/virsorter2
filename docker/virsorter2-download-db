@@ -1,0 +1,527 @@
+#!/opt/conda/envs/virsorter2/bin/python
+"""Install the fixed VirSorter2 database with resumable, shared-safe semantics."""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+import fcntl
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tarfile
+import time
+from typing import BinaryIO, Iterable, Optional, Sequence
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+
+DB_RELEASE = "record-4269607"
+DB_RECORD = "4269607"
+DB_DATASET_VERSION = "v0.4"
+COMPATIBLE_VIRSORTER2 = "2.2.4"
+MANIFEST_NAME = "TAFFISH_DB_MANIFEST.json"
+DONE_MARKER = "Done_all_setup"
+DEFAULT_MIN_FREE_GB = 20.0
+ZENODO_BASE = os.environ.get(
+    "TAFFISH_VIRSORTER2_ZENODO_BASE_URL",
+    "https://zenodo.org/api/records/4269607/files",
+).rstrip("/")
+OSF_URL = os.environ.get(
+    "TAFFISH_VIRSORTER2_OSF_URL", "https://osf.io/v46sc/download"
+)
+
+
+@dataclass(frozen=True)
+class Download:
+    name: str
+    size: int
+    md5: str
+    url: str
+    sha256: Optional[str] = None
+
+
+def zenodo_file(name: str, size: int, md5: str) -> Download:
+    return Download(name=name, size=size, md5=md5, url=f"{ZENODO_BASE}/{name}/content")
+
+
+PRIMARY_DOWNLOADS = (
+    zenodo_file("db.tgz", 44107216, "727ed8addef563c14ca2c374f36c0c55"),
+    zenodo_file(
+        "combined.hmm.gz.split_00", 536870912, "0bec559d5699017a6610d96e64e1011d"
+    ),
+    zenodo_file(
+        "combined.hmm.gz.split_01", 536870912, "83234bbf3c85985a768bccfa0c5fed5d"
+    ),
+    zenodo_file(
+        "combined.hmm.gz.split_02", 147890352, "2bfd325aabbae693bc1b9910e9c1c69f"
+    ),
+    zenodo_file("Pfam-A-Archaea.hmm.gz", 2893007, "70b67b84c7c00ac84255621da3802b11"),
+    zenodo_file("Pfam-A-Bacteria.hmm.gz", 95449523, "420c2d9abc5b3e5a3e44add8ff8c5bad"),
+    zenodo_file("Pfam-A-Eukaryota.hmm.gz", 104545233, "769f779e381de40c3c7cd0c1fc8cde1c"),
+    zenodo_file("Pfam-A-Mixed.hmm.gz", 52887612, "70d30117ab0cb180b667f3e32dafdd6c"),
+    zenodo_file("Pfam-A-Viruses.hmm.gz", 15199216, "150d63c05acb56e75354779d6794f864"),
+    zenodo_file("Pfam-A-acc2desc.tsv.gz", 304949, "080c428a384f8f3cab4d8f3950ea2f80"),
+)
+
+OSF_DOWNLOAD = Download(
+    name="db-osf.tgz",
+    size=1521522712,
+    md5="e0878db28819cd271a7c39d48890335a",
+    sha256="5aa4285a470059b547593dd9ea0bd0adda5fb95e712b3b292f6908767a0a4553",
+    url=OSF_URL,
+)
+
+FINAL_MD5 = {
+    "hmm/viral/combined.hmm": "9bb6d4e968aede068aa9fc414496473f",
+    "hmm/pfam/Pfam-A-Archaea.hmm": "4ac89aba0a383b4e12957f260762820c",
+    "hmm/pfam/Pfam-A-Bacteria.hmm": "13a47f8966737d456d27381ad0983cb0",
+    "hmm/pfam/Pfam-A-Eukaryota.hmm": "3675151b16e675a4f979c76e7e6f5d18",
+    "hmm/pfam/Pfam-A-Mixed.hmm": "450e93a2aa29463c8bee9ca5b1c55c79",
+    "hmm/pfam/Pfam-A-Viruses.hmm": "7c0901ac28b3ba86561d0da06e97ee7b",
+    "hmm/pfam/Pfam-A-acc2desc.tsv": "a67245759c1529aee6485825ae5c3912",
+}
+
+
+class InstallError(RuntimeError):
+    pass
+
+
+def checksum(path: Path, algorithm: str = "md5") -> str:
+    digest = hashlib.new(algorithm)
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def multiple_checksums(path: Path, algorithms: Sequence[str]) -> dict:
+    digests = {name: hashlib.new(name) for name in algorithms}
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            for digest in digests.values():
+                digest.update(chunk)
+    return {name: digest.hexdigest() for name, digest in digests.items()}
+
+
+def verified(path: Path, item: Download) -> bool:
+    if not path.is_file() or path.stat().st_size != item.size:
+        return False
+    expected = {"md5": item.md5}
+    if item.sha256:
+        expected["sha256"] = item.sha256
+    return multiple_checksums(path, tuple(expected)) == expected
+
+
+def _download_once(item: Download, partial: Path) -> None:
+    offset = partial.stat().st_size if partial.exists() else 0
+    if offset > item.size:
+        partial.unlink()
+        offset = 0
+
+    headers = {"User-Agent": "taffish-virsorter2-db-helper/1"}
+    if offset:
+        headers["Range"] = f"bytes={offset}-"
+    request = Request(item.url, headers=headers)
+
+    try:
+        response = urlopen(request, timeout=120)
+    except HTTPError as error:
+        if error.code == 416 and partial.exists() and partial.stat().st_size == item.size:
+            return
+        raise
+
+    with response:
+        status = getattr(response, "status", response.getcode())
+        if offset and status != 206:
+            mode = "wb"
+            offset = 0
+        else:
+            mode = "ab" if offset else "wb"
+        with partial.open(mode) as output:
+            shutil.copyfileobj(response, output, length=1024 * 1024)
+            output.flush()
+            os.fsync(output.fileno())
+
+    if partial.stat().st_size != item.size:
+        raise InstallError(
+            f"downloaded size mismatch for {item.name}: "
+            f"expected {item.size}, got {partial.stat().st_size}"
+        )
+
+
+def download_one(item: Download, download_dir: Path, retries: int = 5) -> Path:
+    destination = download_dir / item.name
+    partial = download_dir / f"{item.name}.part"
+    if verified(destination, item):
+        print(f"Reusing verified download: {destination}")
+        return destination
+    if destination.exists():
+        destination.unlink()
+
+    last_error: Optional[BaseException] = None
+    for attempt in range(1, retries + 1):
+        try:
+            print(f"Downloading {item.name} (attempt {attempt}/{retries})")
+            _download_once(item, partial)
+            os.replace(partial, destination)
+            if not verified(destination, item):
+                destination.unlink(missing_ok=True)
+                raise InstallError(f"checksum verification failed for {item.name}")
+            return destination
+        except (HTTPError, URLError, OSError, InstallError) as error:
+            last_error = error
+            if attempt < retries:
+                time.sleep(min(5 * attempt, 20))
+    raise InstallError(f"unable to download {item.name}: {last_error}")
+
+
+def download_all(items: Sequence[Download], download_dir: Path, jobs: int) -> None:
+    download_dir.mkdir(parents=True, exist_ok=True)
+    with ThreadPoolExecutor(max_workers=jobs) as executor:
+        futures = {executor.submit(download_one, item, download_dir): item for item in items}
+        for future in as_completed(futures):
+            future.result()
+
+
+def safe_extract(archive: Path, destination: Path) -> None:
+    destination.mkdir(parents=True, exist_ok=True)
+    root = destination.resolve()
+    with tarfile.open(archive, "r:gz") as bundle:
+        for member in bundle.getmembers():
+            target = (destination / member.name).resolve()
+            if root != target and root not in target.parents:
+                raise InstallError(f"unsafe archive member: {member.name}")
+            if member.issym() or member.islnk():
+                raise InstallError(f"archive links are not accepted: {member.name}")
+        bundle.extractall(destination)
+
+
+class JoinedFiles:
+    def __init__(self, paths: Iterable[Path]):
+        self.paths = iter(paths)
+        self.current: Optional[BinaryIO] = None
+
+    def read(self, size: int = -1) -> bytes:
+        if size == 0:
+            return b""
+        chunks = []
+        remaining = size
+        while size < 0 or remaining > 0:
+            if self.current is None:
+                try:
+                    self.current = next(self.paths).open("rb")
+                except StopIteration:
+                    break
+            chunk = self.current.read(-1 if size < 0 else remaining)
+            if chunk:
+                chunks.append(chunk)
+                if size >= 0:
+                    remaining -= len(chunk)
+            else:
+                self.current.close()
+                self.current = None
+        return b"".join(chunks)
+
+    def close(self) -> None:
+        if self.current is not None:
+            self.current.close()
+            self.current = None
+
+
+def move_database_tree(extracted: Path, staging: Path) -> None:
+    database = extracted / "db"
+    for name in ("group", "hmm", "rbs"):
+        source = database / name
+        if not source.is_dir():
+            raise InstallError(f"archive does not contain db/{name}/")
+        shutil.move(str(source), str(staging / name))
+    shutil.rmtree(extracted)
+
+
+def unpack_primary(download_dir: Path, staging: Path) -> None:
+    extracted = staging / ".extract"
+    safe_extract(download_dir / "db.tgz", extracted)
+    move_database_tree(extracted, staging)
+
+    pfam = staging / "hmm" / "pfam"
+    pfam.mkdir(parents=True, exist_ok=True)
+    for domain in ("Archaea", "Bacteria", "Eukaryota", "Mixed", "Viruses"):
+        source = download_dir / f"Pfam-A-{domain}.hmm.gz"
+        destination = pfam / f"Pfam-A-{domain}.hmm"
+        with gzip.open(source, "rb") as compressed, destination.open("wb") as output:
+            shutil.copyfileobj(compressed, output, length=1024 * 1024)
+
+    with gzip.open(download_dir / "Pfam-A-acc2desc.tsv.gz", "rb") as compressed, (
+        pfam / "Pfam-A-acc2desc.tsv"
+    ).open("wb") as output:
+        shutil.copyfileobj(compressed, output, length=1024 * 1024)
+
+    viral = staging / "hmm" / "viral"
+    viral.mkdir(parents=True, exist_ok=True)
+    joined = JoinedFiles(
+        download_dir / f"combined.hmm.gz.split_{index}" for index in ("00", "01", "02")
+    )
+    try:
+        with gzip.GzipFile(fileobj=joined, mode="rb") as compressed, (
+            viral / "combined.hmm"
+        ).open("wb") as output:
+            shutil.copyfileobj(compressed, output, length=1024 * 1024)
+    finally:
+        joined.close()
+
+    for relative, expected in FINAL_MD5.items():
+        path = staging / relative
+        if not path.is_file() or checksum(path) != expected:
+            raise InstallError(f"installed checksum verification failed: {relative}")
+
+
+def unpack_osf(download_dir: Path, staging: Path) -> None:
+    extracted = staging / ".extract"
+    safe_extract(download_dir / OSF_DOWNLOAD.name, extracted)
+    move_database_tree(extracted, staging)
+
+
+def database_structure_ok(path: Path) -> bool:
+    return all((path / name).is_dir() for name in ("group", "hmm", "rbs"))
+
+
+def verify_install(path: Path, thorough: bool = True) -> dict:
+    if not database_structure_ok(path):
+        raise InstallError(f"database is incomplete: expected group/, hmm/, and rbs/ under {path}")
+    manifest_path = path / MANIFEST_NAME
+    if not manifest_path.is_file():
+        raise InstallError(f"database manifest is missing: {manifest_path}")
+    try:
+        manifest = json.loads(manifest_path.read_text())
+    except (OSError, ValueError) as error:
+        raise InstallError(f"unable to read database manifest: {error}") from error
+    if manifest.get("schema") != "taffish.virsorter2.database.v1":
+        raise InstallError("database manifest schema is not recognized")
+    if manifest.get("record") != DB_RECORD:
+        raise InstallError(f"database manifest does not describe Zenodo record {DB_RECORD}")
+    if thorough and manifest.get("source") == "zenodo":
+        for relative, expected in FINAL_MD5.items():
+            candidate = path / relative
+            if not candidate.is_file() or checksum(candidate) != expected:
+                raise InstallError(f"installed checksum verification failed: {relative}")
+    return manifest
+
+
+def write_manifest(staging: Path, source: str) -> None:
+    if source == "zenodo":
+        compressed = {
+            item.name: {"size": item.size, "md5": item.md5} for item in PRIMARY_DOWNLOADS
+        }
+    else:
+        compressed = {
+            OSF_DOWNLOAD.name: {
+                "size": OSF_DOWNLOAD.size,
+                "md5": OSF_DOWNLOAD.md5,
+                "sha256": OSF_DOWNLOAD.sha256,
+            }
+        }
+    manifest = {
+        "schema": "taffish.virsorter2.database.v1",
+        "database": "VirSorter2",
+        "dataset_version": DB_DATASET_VERSION,
+        "record": DB_RECORD,
+        "compatible_virsorter2": COMPATIBLE_VIRSORTER2,
+        "source": source,
+        "source_url": f"https://zenodo.org/records/{DB_RECORD}" if source == "zenodo" else OSF_URL,
+        "compressed_downloads": compressed,
+        "installed_md5": FINAL_MD5 if source == "zenodo" else {},
+    }
+    (staging / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    (staging / DONE_MARKER).write_text("VirSorter2 database installation complete\n")
+
+
+def set_shared_permissions(root: Path) -> None:
+    for current, directories, files in os.walk(root):
+        os.chmod(current, 0o755)
+        for name in directories:
+            os.chmod(Path(current) / name, 0o755)
+        for name in files:
+            path = Path(current) / name
+            if not path.is_symlink():
+                os.chmod(path, 0o644)
+
+
+def acquire_lock(root: Path) -> BinaryIO:
+    lock_path = root / f".{DB_RELEASE}.lock"
+    handle = lock_path.open("a+")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as error:
+        handle.close()
+        raise InstallError(f"another database installation holds the lock: {lock_path}") from error
+    return handle
+
+
+def promote(staging: Path, destination: Path, force: bool) -> None:
+    if not destination.exists():
+        os.replace(staging, destination)
+        return
+    if not force:
+        raise InstallError(f"destination already exists: {destination}")
+    backup = destination.parent / f".{destination.name}.backup-{os.getpid()}"
+    os.replace(destination, backup)
+    try:
+        os.replace(staging, destination)
+    except BaseException:
+        os.replace(backup, destination)
+        raise
+    shutil.rmtree(backup)
+
+
+def make_staging(root: Path) -> Path:
+    for stale in root.glob(f".{DB_RELEASE}.staging-*"):
+        if stale.is_dir():
+            shutil.rmtree(stale)
+    staging = root / f".{DB_RELEASE}.staging-{os.getpid()}"
+    staging.mkdir(mode=0o755)
+    return staging
+
+
+def install_source(source: str, download_dir: Path, staging: Path, jobs: int) -> None:
+    if source == "zenodo":
+        download_all(PRIMARY_DOWNLOADS, download_dir, jobs)
+        unpack_primary(download_dir, staging)
+    else:
+        download_all((OSF_DOWNLOAD,), download_dir, 1)
+        unpack_osf(download_dir, staging)
+    write_manifest(staging, source)
+    set_shared_permissions(staging)
+    verify_install(staging, thorough=True)
+
+
+def default_root() -> Path:
+    mounted = Path("/db-install")
+    if mounted.is_dir():
+        return mounted
+    return Path.cwd()
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="virsorter2-download-db",
+        description=(
+            "Download and atomically install the VirSorter2 Zenodo record 4269607 "
+            "database for personal or site-wide read-only reuse."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Standard host roots:
+  ~/.local/share/taffish/databases/virsorter2
+  /usr/local/share/taffish/databases/virsorter2
+  /opt/taffish/databases/virsorter2
+
+When TAFFISH_VIRSORTER2_DB_INSTALL_ROOT is set on the host wrapper, that
+directory is mounted read-write at /db-install and becomes this helper's
+default root. The completed version directory is record-4269607.
+""",
+    )
+    parser.add_argument("--db-root", type=Path, help="parent directory for the versioned database")
+    parser.add_argument("--jobs", type=int, default=4, help="parallel Zenodo downloads (1-8; default: 4)")
+    parser.add_argument(
+        "--source",
+        choices=("auto", "zenodo", "osf"),
+        default="auto",
+        help="download source; auto falls back from Zenodo to OSF",
+    )
+    parser.add_argument("--min-free-gb", type=float, default=DEFAULT_MIN_FREE_GB)
+    parser.add_argument("--force", action="store_true", help="replace an existing version after staging")
+    parser.add_argument("--remove-downloads", action="store_true", help="remove verified archives after success")
+    parser.add_argument("--verify-only", action="store_true", help="verify an existing completed installation")
+    parser.add_argument("--dry-run", action="store_true", help="print the plan without writing or downloading")
+    return parser.parse_args(argv)
+
+
+def print_plan(root: Path, args: argparse.Namespace) -> None:
+    destination = root / DB_RELEASE
+    download_dir = root / "downloads" / DB_RELEASE
+    print(f"VirSorter2 database dataset: {DB_DATASET_VERSION} (Zenodo record {DB_RECORD})")
+    print(f"Compatible VirSorter2: {COMPATIBLE_VIRSORTER2}")
+    print(f"Destination: {destination}")
+    print(f"Download cache: {download_dir}")
+    print(f"Source policy: {args.source}")
+    print(f"Parallel downloads: {args.jobs}")
+    print(f"Minimum free space: {args.min_free_gb:g} GiB")
+    print("Primary compressed bytes: " + str(sum(item.size for item in PRIMARY_DOWNLOADS)))
+    print(f"Fallback URL: {OSF_URL}")
+    print(f"Fallback SHA256: {OSF_DOWNLOAD.sha256}")
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+    if not 1 <= args.jobs <= 8:
+        raise InstallError("--jobs must be between 1 and 8")
+    if args.min_free_gb < 0:
+        raise InstallError("--min-free-gb cannot be negative")
+
+    root = (args.db_root or default_root()).expanduser().resolve()
+    destination = root / DB_RELEASE
+    download_dir = root / "downloads" / DB_RELEASE
+    print_plan(root, args)
+    if args.dry_run:
+        return 0
+
+    os.umask(0o022)
+    root.mkdir(parents=True, exist_ok=True, mode=0o755)
+    lock = acquire_lock(root)
+    try:
+        if args.verify_only:
+            manifest = verify_install(destination, thorough=True)
+            print(f"Verified database: {destination} ({manifest['source']})")
+            return 0
+        if destination.exists() and not args.force:
+            manifest = verify_install(destination, thorough=True)
+            print(f"Existing complete database retained: {destination} ({manifest['source']})")
+            return 0
+        free_bytes = shutil.disk_usage(root).free
+        required = int(args.min_free_gb * 1024**3)
+        if free_bytes < required:
+            raise InstallError(
+                f"insufficient free space under {root}: "
+                f"need at least {args.min_free_gb:g} GiB, have {free_bytes / 1024**3:.1f} GiB"
+            )
+
+        sources = ("zenodo", "osf") if args.source == "auto" else (args.source,)
+        last_error: Optional[BaseException] = None
+        for source in sources:
+            staging = make_staging(root)
+            try:
+                print(f"Installing from {source} into staging: {staging}")
+                install_source(source, download_dir, staging, args.jobs)
+                promote(staging, destination, args.force)
+                last_error = None
+                break
+            except BaseException as error:
+                last_error = error
+                shutil.rmtree(staging, ignore_errors=True)
+                if source == "zenodo" and args.source == "auto":
+                    print(f"Zenodo installation failed; trying official OSF fallback: {error}", file=sys.stderr)
+                    continue
+                raise
+        if last_error is not None:
+            raise InstallError(str(last_error))
+        if args.remove_downloads:
+            shutil.rmtree(download_dir)
+            print(f"Removed download cache: {download_dir}")
+        print(f"Database ready: {destination}")
+        print("Completed files are mode 0644 and directories are mode 0755 for shared read-only reuse.")
+        return 0
+    finally:
+        lock.close()
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (InstallError, OSError, tarfile.TarError, gzip.BadGzipFile) as error:
+        print(f"virsorter2-download-db: {error}", file=sys.stderr)
+        raise SystemExit(2)

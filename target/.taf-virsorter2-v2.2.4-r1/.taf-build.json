@@ -1,0 +1,6 @@
+{
+  "artifact": "taf-virsorter2-v2.2.4-r1",
+  "schema": "taffish.build/v1",
+  "source_sha256": "f4050fb08ddda52986498056bf4e9bdad0c35c3ecf2ff2c9dea3c037afee9a89",
+  "wrapper_sha256": "ad60d24014745e5b0583ec76e1a1c1c0e4f3180813a120cd3fa553da76cf8c98"
+}

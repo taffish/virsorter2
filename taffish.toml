@@ -1,0 +1,49 @@
+[package]
+name = "virsorter2"
+kind = "tool"
+version = "2.2.4"
+release = 1
+license = "Apache-2.0"
+main = "src/main.taf"
+
+[repository]
+url = "https://github.com/taffish/virsorter2"
+
+[command]
+name = "taf-virsorter2"
+
+[runtime]
+pipe = true
+command_mode = true
+
+[container]
+image = "ghcr.io/taffish/virsorter2:2.2.4-r1"
+dockerfile = "docker/Dockerfile"
+build_platforms = "linux/amd64,linux/arm64"
+
+[meta]
+domain = "bio"
+categories = ["virus-identification", "viromics", "metagenomics", "viral-genomics", "machine-learning"]
+keywords = ["VirSorter2", "virsorter", "virus identification", "viral sequence", "viral contig", "provirus", "dsDNA phage", "ssDNA virus", "RNA virus", "NCLDV", "lavidaviridae", "virophage", "metagenome", "Prodigal", "HMMER", "LAST", "Snakemake"]
+description = "VirSorter2 2.2.4 command-line runtime for identifying diverse viral sequences, with the public workflows, pinned helper closure, and a resumable personal/site-wide database installer with read-only automatic reuse."
+
+[upstream]
+name = "VirSorter2"
+type = "github"
+repo = "jiarong/VirSorter2"
+homepage = "https://github.com/jiarong/VirSorter2"
+release_url = "https://github.com/jiarong/VirSorter2/releases/tag/v2.2.4"
+downloads = "https://codeload.github.com/jiarong/VirSorter2/tar.gz/refs/tags/v2.2.4; https://conda.anaconda.org/bioconda/noarch/virsorter-2.2.4-pyhdfd78af_2.tar.bz2"
+version = "2.2.4"
+license = "GPL-2.0-or-later"
+citation = "Guo et al. 2021, Microbiome 9:37"
+doi = "10.1186/s40168-020-00990-y"
+pmid = "33522966"
+watch = "tags"
+strip_prefix = "v"
+
+[smoke]
+backend = "docker"
+timeout = 300
+exist = ["virsorter", "virsorter-upstream", "virsorter2-download-db", "virsorter2-smoke", "python", "snakemake", "prodigal", "hmmsearch", "hmmpress", "hmmbuild", "lastal", "lastdb", "ncbi-genome-download", "mamba", "conda", "cookiecutter", "git", "sh", "awk", "basename", "cat", "cp", "grep", "gunzip", "ln", "mkdir", "mv", "printf", "rm", "rmdir", "sed", "sleep", "tail", "tar", "touch", "tr", "wc", "wget", "xargs", "gzip", "bzip2"]
+test = ["virsorter2-smoke identity", "virsorter2-smoke commands", "virsorter2-smoke config", "virsorter2-smoke setup-plan", "virsorter2-smoke bio-tools", "virsorter2-smoke training", "virsorter2-smoke db-boundary", "virsorter2-smoke db-helper"]
